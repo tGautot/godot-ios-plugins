@@ -30,6 +30,8 @@
 
 #include "arkit_session_delegate.h"
 #include "arkit_interface.h"
+#include <ARKit/ARImageAnchor.h>
+#include <ARKit/ARKit.h>
 
 @implementation ARKitSessionDelegate
 

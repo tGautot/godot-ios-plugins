@@ -31,6 +31,15 @@
 #include "core/os/os.h"
 #include "core/version.h"
 #include "scene/resources/surface_tool.h"
+#include "servers/xr/xr_positional_tracker.h"
+#include <ARKit/ARImageAnchor.h>
+#include <ARKit/ARReferenceImage.h>
+#include <Foundation/Foundation.h>
+#include <Foundation/NSString.h>
+#include <ImageIO/CGImageProperties.h>
+#include <ImageIO/ImageIO.h>
+#include <MacTypes.h>
+#include <_types/_uint16_t.h>
 
 #if VERSION_MAJOR == 4
 #include "core/input/input.h"
@@ -76,6 +85,7 @@
 // just a dirty workaround for now, declare these as globals. I'll probably encapsulate ARSession and associated logic into an mm object and change ARKitInterface to a normal cpp object that consumes it.
 API_AVAILABLE(ios(11.0))
 ARSession *ar_session;
+ARWorldTrackingConfiguration *configuration;
 
 ARKitSessionDelegate *ar_delegate;
 NSTimeInterval last_timestamp;
@@ -91,7 +101,7 @@ void ARKitInterface::start_session() {
 
 		if (@available(iOS 11, *)) {
 			Class ARWorldTrackingConfigurationClass = NSClassFromString(@"ARWorldTrackingConfiguration");
-			ARWorldTrackingConfiguration *configuration = [ARWorldTrackingConfigurationClass new];
+			configuration = [ARWorldTrackingConfigurationClass new];
 
 			configuration.lightEstimationEnabled = light_estimation_is_enabled;
 			if (plane_detection_is_enabled) {
@@ -265,6 +275,7 @@ void ARKitInterface::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_exposure_offset"), &ARKitInterface::get_exposure_offset);
 
 	ClassDB::bind_method(D_METHOD("raycast", "screen_coord"), &ARKitInterface::raycast);
+	ClassDB::bind_method(D_METHOD("track_image", "img", "img_name", "img_physical_width"), &ARKitInterface::track_image);
 }
 
 #if VERSION_MAJOR != 4
@@ -494,7 +505,7 @@ Vector<BlitToScreen> ARKitInterface::post_draw_viewport(RID p_render_target, con
 }
 
 
-GodotARTracker *ARKitInterface::get_anchor_for_uuid(const unsigned char *p_uuid) {
+XRPositionalTracker *ARKitInterface::get_anchor_for_uuid(const unsigned char *p_uuid, const char* name) {
 	if (anchors == NULL) {
 		num_anchors = 0;
 		max_anchors = 10;
@@ -516,22 +527,20 @@ GodotARTracker *ARKitInterface::get_anchor_for_uuid(const unsigned char *p_uuid)
 	}
 
 #if VERSION_MAJOR == 4
-	ARKitAnchorMesh *new_tracker = memnew(ARKitAnchorMesh);
+	XRPositionalTracker *new_tracker = memnew(XRPositionalTracker);
 	new_tracker->set_tracker_type(XRServer::TRACKER_ANCHOR);
 #else
 	ARVRPositionalTracker *new_tracker = memnew(ARVRPositionalTracker);
 	new_tracker->set_type(ARVRServer::TRACKER_ANCHOR);
 #endif
 
-	char tracker_name[256];
-	sprintf(tracker_name, "Anchor %02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", p_uuid[0], p_uuid[1], p_uuid[2], p_uuid[3], p_uuid[4], p_uuid[5], p_uuid[6], p_uuid[7], p_uuid[8], p_uuid[9], p_uuid[10], p_uuid[11], p_uuid[12], p_uuid[13], p_uuid[14], p_uuid[15]);
-
-	String name = tracker_name;
-	print_line("Adding tracker " + name);
+	
+	String tracker_name = name;
+	print_line("Adding tracker " + tracker_name);
 #if VERSION_MAJOR == 4
-	new_tracker->set_tracker_name(name);
+	new_tracker->set_tracker_name(tracker_name);
 #else
-	new_tracker->set_name(name);
+	new_tracker->set_name(tracker_name);
 #endif
 
 // add our tracker
@@ -587,338 +596,327 @@ void ARKitInterface::remove_all_anchors() {
 	}
 }
 
+static int process_count = 0;
 void ARKitInterface::process() {
 	GODOT_MAKE_THREAD_SAFE
 
+	if(process_count % 300 == 0){
+		printf("ARKit v0 processing %d...\n", process_count);
+	}
+
+	process_count++;
+
+
 	if (@available(iOS 11.0, *)) {
-		if (initialized) {
-			// get our next ARFrame
-			ARFrame *current_frame = ar_session.currentFrame;
-			if (last_timestamp != current_frame.timestamp) {
-				// only process if we have a new frame
-				last_timestamp = current_frame.timestamp;
+		// I am scared of objective-c, so I am not negating that condition
+	} else {
+		return;
+	}
+	if (!initialized) {
+		return;
+	}
 
-				// get some info about our screen and orientation
+	// get our next ARFrame
+	ARFrame *current_frame = ar_session.currentFrame;
+	if (last_timestamp != current_frame.timestamp) {
+		// only process if we have a new frame
+		last_timestamp = current_frame.timestamp;
+
+		// get some info about our screen and orientation
 #if VERSION_MAJOR == 4
-				Size2 screen_size = DisplayServer::get_singleton()->screen_get_size();
+		Size2 screen_size = DisplayServer::get_singleton()->screen_get_size();
 #else
-				Size2 screen_size = OS::get_singleton()->get_window_size();
+		Size2 screen_size = OS::get_singleton()->get_window_size();
 #endif
-				UIInterfaceOrientation orientation = UIInterfaceOrientationUnknown;
+		UIInterfaceOrientation orientation = UIInterfaceOrientationUnknown;
 
-				if (@available(iOS 13, *)) {
-					orientation = [UIApplication sharedApplication].delegate.window.windowScene.interfaceOrientation;
-				} else {
-					orientation = [[UIApplication sharedApplication] statusBarOrientation];
+		if (@available(iOS 13, *)) {
+			orientation = [UIApplication sharedApplication].delegate.window.windowScene.interfaceOrientation;
+		} else {
+			orientation = [[UIApplication sharedApplication] statusBarOrientation];
+		}
+
+		// Grab our camera image for our backbuffer
+		CVPixelBufferRef pixelBuffer = current_frame.capturedImage;
+		if ((CVPixelBufferGetPlaneCount(pixelBuffer) == 2) && (feed != NULL)) {
+			// Plane 0 is our Y and Plane 1 is our CbCr buffer
+
+			// ignored, we check each plane separately
+			// image_width = CVPixelBufferGetWidth(pixelBuffer);
+			// image_height = CVPixelBufferGetHeight(pixelBuffer);
+
+			// printf("Pixel buffer %i - %i\n", image_width, image_height);
+
+			CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+
+			// get our buffers
+			unsigned char *dataY = (unsigned char *)CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
+			unsigned char *dataCbCr = (unsigned char *)CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
+			OSType pix_fmt = CVPixelBufferGetPixelFormatType(pixelBuffer);
+			// TODO send pix format to godot-side to adjust ycbcr->rgb shader parameter
+
+			if (dataY == NULL) {
+				print_line("Couldn't access Y pixel buffer data");
+			} else if (dataCbCr == NULL) {
+				print_line("Couldn't access CbCr pixel buffer data");
+			} else {
+				Ref<Image> img[2];
+				size_t extraLeft, extraRight, extraTop, extraBottom;
+
+				CVPixelBufferGetExtendedPixels(pixelBuffer, &extraLeft, &extraRight, &extraTop, &extraBottom);
+
+				{
+					// do Y
+					size_t new_width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0);
+					size_t new_height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0);
+					size_t bytes_per_row = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
+
+					if ((image_width[0] != new_width) || (image_height[0] != new_height)) {
+						printf("- Camera padding l:%lu r:%lu t:%lu b:%lu\n", extraLeft, extraRight, extraTop, extraBottom);
+						printf("- Camera Y plane size: %lu, %lu - %lu\n", new_width, new_height, bytes_per_row);
+
+						image_width[0] = new_width;
+						image_height[0] = new_height;
+						img_data[0].resize(new_width * new_height);
+					}
+
+#if VERSION_MAJOR == 4
+					uint8_t *w = img_data[0].ptrw();
+#else
+					PoolVector<uint8_t>::Write w = img_data[0].write();
+#endif
+
+					if (new_width == bytes_per_row) {
+#if VERSION_MAJOR == 4
+						memcpy(w, dataY, new_width * new_height);
+#else
+						memcpy(w.ptr(), dataY, new_width * new_height);
+#endif
+					} else {
+						size_t offset_a = 0;
+						size_t offset_b = extraLeft + (extraTop * bytes_per_row);
+						for (size_t r = 0; r < new_height; r++) {
+#if VERSION_MAJOR == 4
+							memcpy(w + offset_a, dataY + offset_b, new_width);
+#else
+							memcpy(w.ptr() + offset_a, dataY + offset_b, new_width);
+#endif
+							offset_a += new_width;
+							offset_b += bytes_per_row;
+						}
+					}
+
+#if VERSION_MAJOR == 4
+					img[0].instantiate();
+					img[0]->initialize_data(new_width, new_height, 0, Image::FORMAT_R8, img_data[0]);
+#else
+					img[0].instance();
+					img[0]->create(new_width, new_height, 0, Image::FORMAT_R8, img_data[0]);
+#endif
 				}
 
-				// Grab our camera image for our backbuffer
-				CVPixelBufferRef pixelBuffer = current_frame.capturedImage;
-				if ((CVPixelBufferGetPlaneCount(pixelBuffer) == 2) && (feed != NULL)) {
-					// Plane 0 is our Y and Plane 1 is our CbCr buffer
+				{
+					// do CbCr
+					size_t new_width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1);
+					size_t new_height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1);
+					size_t bytes_per_row = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
 
-					// ignored, we check each plane separately
-					// image_width = CVPixelBufferGetWidth(pixelBuffer);
-					// image_height = CVPixelBufferGetHeight(pixelBuffer);
+					if ((image_width[1] != new_width) || (image_height[1] != new_height)) {
+						printf("- Camera CbCr plane size: %lu, %lu - %lu\n", new_width, new_height, bytes_per_row);
 
-					// printf("Pixel buffer %i - %i\n", image_width, image_height);
+						image_width[1] = new_width;
+						image_height[1] = new_height;
+						img_data[1].resize(2 * new_width * new_height);
+					}
 
-					CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+#if VERSION_MAJOR == 4
+					uint8_t *w = img_data[1].ptrw();
+#else
+					PoolVector<uint8_t>::Write w = img_data[1].write();
+#endif
 
-					// get our buffers
-					unsigned char *dataY = (unsigned char *)CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0);
-					unsigned char *dataCbCr = (unsigned char *)CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1);
-
-					if (dataY == NULL) {
-						print_line("Couldn't access Y pixel buffer data");
-					} else if (dataCbCr == NULL) {
-						print_line("Couldn't access CbCr pixel buffer data");
+					if ((2 * new_width) == bytes_per_row) {
+#if VERSION_MAJOR == 4
+						memcpy(w, dataCbCr, 2 * new_width * new_height);
+#else
+						memcpy(w.ptr(), dataCbCr, 2 * new_width * new_height);
+#endif
 					} else {
-						Ref<Image> img[2];
-						size_t extraLeft, extraRight, extraTop, extraBottom;
-
-						CVPixelBufferGetExtendedPixels(pixelBuffer, &extraLeft, &extraRight, &extraTop, &extraBottom);
-
-						{
-							// do Y
-							size_t new_width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0);
-							size_t new_height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0);
-							size_t bytes_per_row = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
-
-							if ((image_width[0] != new_width) || (image_height[0] != new_height)) {
-								printf("- Camera padding l:%lu r:%lu t:%lu b:%lu\n", extraLeft, extraRight, extraTop, extraBottom);
-								printf("- Camera Y plane size: %lu, %lu - %lu\n", new_width, new_height, bytes_per_row);
-
-								image_width[0] = new_width;
-								image_height[0] = new_height;
-								img_data[0].resize(new_width * new_height);
-							}
-
+						size_t offset_a = 0;
+						size_t offset_b = extraLeft + (extraTop * bytes_per_row);
+						for (size_t r = 0; r < new_height; r++) {
 #if VERSION_MAJOR == 4
-							uint8_t *w = img_data[0].ptrw();
+							memcpy(w + offset_a, dataCbCr + offset_b, 2 * new_width);
 #else
-							PoolVector<uint8_t>::Write w = img_data[0].write();
+							memcpy(w.ptr() + offset_a, dataCbCr + offset_b, 2 * new_width);
 #endif
-
-							if (new_width == bytes_per_row) {
-#if VERSION_MAJOR == 4
-								memcpy(w, dataY, new_width * new_height);
-#else
-								memcpy(w.ptr(), dataY, new_width * new_height);
-#endif
-							} else {
-								size_t offset_a = 0;
-								size_t offset_b = extraLeft + (extraTop * bytes_per_row);
-								for (size_t r = 0; r < new_height; r++) {
-#if VERSION_MAJOR == 4
-									memcpy(w + offset_a, dataY + offset_b, new_width);
-#else
-									memcpy(w.ptr() + offset_a, dataY + offset_b, new_width);
-#endif
-									offset_a += new_width;
-									offset_b += bytes_per_row;
-								}
-							}
-
-#if VERSION_MAJOR == 4
-              				img[0].instantiate();
-        					img[0]->initialize_data(new_width, new_height, 0, Image::FORMAT_R8, img_data[0]);
-#else
-            				img[0].instance();
-            				img[0]->create(new_width, new_height, 0, Image::FORMAT_R8, img_data[0]);
-#endif
+							offset_a += 2 * new_width;
+							offset_b += bytes_per_row;
 						}
-
-						{
-							// do CbCr
-							size_t new_width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1);
-							size_t new_height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1);
-							size_t bytes_per_row = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
-
-							if ((image_width[1] != new_width) || (image_height[1] != new_height)) {
-								printf("- Camera CbCr plane size: %lu, %lu - %lu\n", new_width, new_height, bytes_per_row);
-
-								image_width[1] = new_width;
-								image_height[1] = new_height;
-								img_data[1].resize(2 * new_width * new_height);
-							}
+					}
 
 #if VERSION_MAJOR == 4
-							uint8_t *w = img_data[1].ptrw();
+					img[1].instantiate();
+					img[1]->initialize_data(new_width, new_height, 0, Image::FORMAT_RG8, img_data[1]);
 #else
-							PoolVector<uint8_t>::Write w = img_data[1].write();
+					img[1].instance();
+					img[1]->create(new_width, new_height, 0, Image::FORMAT_RG8, img_data[1]);
 #endif
+				}
 
-							if ((2 * new_width) == bytes_per_row) {
-#if VERSION_MAJOR == 4
-								memcpy(w, dataCbCr, 2 * new_width * new_height);
-#else
-								memcpy(w.ptr(), dataCbCr, 2 * new_width * new_height);
-#endif
-							} else {
-								size_t offset_a = 0;
-								size_t offset_b = extraLeft + (extraTop * bytes_per_row);
-								for (size_t r = 0; r < new_height; r++) {
-#if VERSION_MAJOR == 4
-									memcpy(w + offset_a, dataCbCr + offset_b, 2 * new_width);
-#else
-									memcpy(w.ptr() + offset_a, dataCbCr + offset_b, 2 * new_width);
-#endif
-									offset_a += 2 * new_width;
-									offset_b += bytes_per_row;
-								}
-							}
-
-#if VERSION_MAJOR == 4
-            				img[1].instantiate();
-            				img[1]->initialize_data(new_width, new_height, 0, Image::FORMAT_RG8, img_data[1]);
-#else
-            				img[1].instance();
-            				img[1]->create(new_width, new_height, 0, Image::FORMAT_RG8, img_data[1]);
-#endif
-						}
-
-						// set our texture...
+				// set our texture...
 #if VERSION_MAJOR == 4 && VERSION_MINOR >= 4
-						feed->set_ycbcr_images(img[0], img[1]);
+				feed->set_ycbcr_images(img[0], img[1]);
 #else
-						feed->set_YCbCr_imgs(img[0], img[1]);
+				feed->set_YCbCr_imgs(img[0], img[1]);
 #endif
 
-						// now build our transform to display this as a background image that matches our camera
-						// this transform takes a point from image space to screen space
-						CGAffineTransform affine_transform = [current_frame displayTransformForOrientation:orientation viewportSize:CGSizeMake(screen_size.width, screen_size.height)];
-						
-						Transform2D display_transform = Transform2D(
-								affine_transform.a, affine_transform.b,
-								affine_transform.c, affine_transform.d,
-								affine_transform.tx, affine_transform.ty);
+				// now build our transform to display this as a background image that matches our camera
+				// this transform takes a point from image space to screen space
+				CGAffineTransform affine_transform = [current_frame displayTransformForOrientation:orientation viewportSize:CGSizeMake(screen_size.width, screen_size.height)];
+				
+				Transform2D display_transform = Transform2D(
+						affine_transform.a, affine_transform.b,
+						affine_transform.c, affine_transform.d,
+						affine_transform.tx, affine_transform.ty);
 
-						feed->set_transform(display_transform);
-					}
-
-					// and unlock
-					CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-				}
-
-				// Record light estimation to apply to our scene
-				if (light_estimation_is_enabled) {
-					ambient_intensity = current_frame.lightEstimate.ambientIntensity;
-
-					///@TODO it's there, but not there.. what to do with this...
-					// https://developer.apple.com/documentation/arkit/arlightestimate?language=objc
-					ambient_color_temperature = current_frame.lightEstimate.ambientColorTemperature;
-				}
-
-				// Process our camera
-				ARCamera *camera = current_frame.camera;
-
-				// Record camera exposure
-				if (@available(iOS 13, *)) {
-					exposure_offset = camera.exposureOffset;
-				}
-
-				// strangely enough we have to states, rolling them up into one
-				if (camera.trackingState == ARTrackingStateNotAvailable) {
-					// no tracking, would be good if we black out the screen or something...
-					tracking_state = GODOT_AR_STATE_NOT_TRACKING;
-				} else {
-					if (camera.trackingState == ARTrackingStateNormal) {
-						tracking_state = GODOT_AR_STATE_NOT_TRACKING;
-					} else if (camera.trackingStateReason == ARTrackingStateReasonExcessiveMotion) {
-						tracking_state = GODOT_AR_STATE_EXCESSIVE_MOTION;
-					} else if (camera.trackingStateReason == ARTrackingStateReasonInsufficientFeatures) {
-						tracking_state = GODOT_AR_STATE_INSUFFICIENT_FEATURES;
-					} else {
-						tracking_state = GODOT_AR_STATE_UNKNOWN_TRACKING;
-					}
-
-					// copy our current frame transform
-					matrix_float4x4 m44 = camera.transform;
-					if (orientation == UIInterfaceOrientationLandscapeLeft) {
-						transform.basis.rows[0].x = -m44.columns[0][0];
-						transform.basis.rows[1].x = -m44.columns[0][1];
-						transform.basis.rows[2].x = -m44.columns[0][2];
-						transform.basis.rows[0].y = -m44.columns[1][0];
-						transform.basis.rows[1].y = -m44.columns[1][1];
-						transform.basis.rows[2].y = -m44.columns[1][2];
-					} else if (orientation == UIInterfaceOrientationPortrait) {
-						transform.basis.rows[0].x = m44.columns[1][0];
-						transform.basis.rows[1].x = m44.columns[1][1];
-						transform.basis.rows[2].x = m44.columns[1][2];
-						transform.basis.rows[0].y = -m44.columns[0][0];
-						transform.basis.rows[1].y = -m44.columns[0][1];
-						transform.basis.rows[2].y = -m44.columns[0][2];
-					} else if (orientation == UIInterfaceOrientationLandscapeRight) {
-						transform.basis.rows[0].x = m44.columns[0][0];
-						transform.basis.rows[1].x = m44.columns[0][1];
-						transform.basis.rows[2].x = m44.columns[0][2];
-						transform.basis.rows[0].y = m44.columns[1][0];
-						transform.basis.rows[1].y = m44.columns[1][1];
-						transform.basis.rows[2].y = m44.columns[1][2];
-					} else if (orientation == UIInterfaceOrientationPortraitUpsideDown) {
-						transform.basis.rows[0].x = -m44.columns[1][0];
-						transform.basis.rows[1].x = -m44.columns[1][1];
-						transform.basis.rows[2].x = -m44.columns[1][2];
-						transform.basis.rows[0].y = m44.columns[0][0];
-						transform.basis.rows[1].y = m44.columns[0][1];
-						transform.basis.rows[2].y = m44.columns[0][2];
-					}
-					
-					transform.basis.rows[0].z = m44.columns[2][0];
-					transform.basis.rows[1].z = m44.columns[2][1];
-					transform.basis.rows[2].z = m44.columns[2][2];
-					transform.origin.x = m44.columns[3][0];
-					transform.origin.y = m44.columns[3][1];
-					transform.origin.z = m44.columns[3][2];
-
-					if (m_head.is_valid()) {
-							// Set our head position, note in real space, reference frame and world scale is applied later
-							m_head->set_pose("default", transform, Vector3(), Vector3(), XRPose::XR_TRACKING_CONFIDENCE_HIGH);
-					}
-
-					// copy our current frame projection, investigate using projectionMatrixWithViewportSize:orientation:zNear:zFar: so we can set our own near and far
-					m44 = [camera projectionMatrixForOrientation:orientation viewportSize:CGSizeMake(screen_size.width, screen_size.height) zNear:z_near zFar:z_far];
-
-					projection.columns[0][0] = m44.columns[0][0];
-					projection.columns[1][0] = m44.columns[1][0];
-					projection.columns[2][0] = m44.columns[2][0];
-					projection.columns[3][0] = m44.columns[3][0];
-					projection.columns[0][1] = m44.columns[0][1];
-					projection.columns[1][1] = m44.columns[1][1];
-					projection.columns[2][1] = m44.columns[2][1];
-					projection.columns[3][1] = m44.columns[3][1];
-					projection.columns[0][2] = m44.columns[0][2];
-					projection.columns[1][2] = m44.columns[1][2];
-					projection.columns[2][2] = m44.columns[2][2];
-					projection.columns[3][2] = m44.columns[3][2];
-					projection.columns[0][3] = m44.columns[0][3];
-					projection.columns[1][3] = m44.columns[1][3];
-					projection.columns[2][3] = m44.columns[2][3];
-					projection.columns[3][3] = m44.columns[3][3];
-				}
+				feed->set_transform(display_transform);
 			}
+
+			// and unlock
+			CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+		}
+
+		// Record light estimation to apply to our scene
+		if (light_estimation_is_enabled) {
+			ambient_intensity = current_frame.lightEstimate.ambientIntensity;
+
+			///@TODO it's there, but not there.. what to do with this...
+			// https://developer.apple.com/documentation/arkit/arlightestimate?language=objc
+			ambient_color_temperature = current_frame.lightEstimate.ambientColorTemperature;
+		}
+
+		// Process our camera
+		ARCamera *camera = current_frame.camera;
+
+		// Record camera exposure
+		if (@available(iOS 13, *)) {
+			exposure_offset = camera.exposureOffset;
+		}
+
+		// strangely enough we have to states, rolling them up into one
+		if (camera.trackingState == ARTrackingStateNotAvailable) {
+			// no tracking, would be good if we black out the screen or something...
+			tracking_state = GODOT_AR_STATE_NOT_TRACKING;
+		} else {
+			if (camera.trackingState == ARTrackingStateNormal) {
+				tracking_state = GODOT_AR_STATE_NOT_TRACKING;
+			} else if (camera.trackingStateReason == ARTrackingStateReasonExcessiveMotion) {
+				tracking_state = GODOT_AR_STATE_EXCESSIVE_MOTION;
+			} else if (camera.trackingStateReason == ARTrackingStateReasonInsufficientFeatures) {
+				tracking_state = GODOT_AR_STATE_INSUFFICIENT_FEATURES;
+			} else {
+				tracking_state = GODOT_AR_STATE_UNKNOWN_TRACKING;
+			}
+
+			// copy our current frame transform
+			matrix_float4x4 m44 = camera.transform;
+			if (orientation == UIInterfaceOrientationLandscapeLeft) {
+				transform.basis.rows[0].x = -m44.columns[0][0];
+				transform.basis.rows[1].x = -m44.columns[0][1];
+				transform.basis.rows[2].x = -m44.columns[0][2];
+				transform.basis.rows[0].y = -m44.columns[1][0];
+				transform.basis.rows[1].y = -m44.columns[1][1];
+				transform.basis.rows[2].y = -m44.columns[1][2];
+			} else if (orientation == UIInterfaceOrientationPortrait) {
+				transform.basis.rows[0].x = m44.columns[1][0];
+				transform.basis.rows[1].x = m44.columns[1][1];
+				transform.basis.rows[2].x = m44.columns[1][2];
+				transform.basis.rows[0].y = -m44.columns[0][0];
+				transform.basis.rows[1].y = -m44.columns[0][1];
+				transform.basis.rows[2].y = -m44.columns[0][2];
+			} else if (orientation == UIInterfaceOrientationLandscapeRight) {
+				transform.basis.rows[0].x = m44.columns[0][0];
+				transform.basis.rows[1].x = m44.columns[0][1];
+				transform.basis.rows[2].x = m44.columns[0][2];
+				transform.basis.rows[0].y = m44.columns[1][0];
+				transform.basis.rows[1].y = m44.columns[1][1];
+				transform.basis.rows[2].y = m44.columns[1][2];
+			} else if (orientation == UIInterfaceOrientationPortraitUpsideDown) {
+				transform.basis.rows[0].x = -m44.columns[1][0];
+				transform.basis.rows[1].x = -m44.columns[1][1];
+				transform.basis.rows[2].x = -m44.columns[1][2];
+				transform.basis.rows[0].y = m44.columns[0][0];
+				transform.basis.rows[1].y = m44.columns[0][1];
+				transform.basis.rows[2].y = m44.columns[0][2];
+			}
+			
+			transform.basis.rows[0].z = m44.columns[2][0];
+			transform.basis.rows[1].z = m44.columns[2][1];
+			transform.basis.rows[2].z = m44.columns[2][2];
+			transform.origin.x = m44.columns[3][0];
+			transform.origin.y = m44.columns[3][1];
+			transform.origin.z = m44.columns[3][2];
+
+			if (m_head.is_valid()) {
+					// Set our head position, note in real space, reference frame and world scale is applied later
+					m_head->set_pose("default", transform, Vector3(), Vector3(), XRPose::XR_TRACKING_CONFIDENCE_HIGH);
+			}
+
+			// copy our current frame projection, investigate using projectionMatrixWithViewportSize:orientation:zNear:zFar: so we can set our own near and far
+			m44 = [camera projectionMatrixForOrientation:orientation viewportSize:CGSizeMake(screen_size.width, screen_size.height) zNear:z_near zFar:z_far];
+
+			projection.columns[0][0] = m44.columns[0][0];
+			projection.columns[1][0] = m44.columns[1][0];
+			projection.columns[2][0] = m44.columns[2][0];
+			projection.columns[3][0] = m44.columns[3][0];
+			projection.columns[0][1] = m44.columns[0][1];
+			projection.columns[1][1] = m44.columns[1][1];
+			projection.columns[2][1] = m44.columns[2][1];
+			projection.columns[3][1] = m44.columns[3][1];
+			projection.columns[0][2] = m44.columns[0][2];
+			projection.columns[1][2] = m44.columns[1][2];
+			projection.columns[2][2] = m44.columns[2][2];
+			projection.columns[3][2] = m44.columns[3][2];
+			projection.columns[0][3] = m44.columns[0][3];
+			projection.columns[1][3] = m44.columns[1][3];
+			projection.columns[2][3] = m44.columns[2][3];
+			projection.columns[3][3] = m44.columns[3][3];
 		}
 	}
 }
 
+
 void ARKitInterface::_add_or_update_anchor(GodotARAnchor *p_anchor) {
 	GODOT_MAKE_THREAD_SAFE
 
+	printf("Adding or updating anchor\n");
+
 	if (@available(iOS 11.0, *)) {
 		ARAnchor *anchor = (ARAnchor *)p_anchor;
-
+		
 		unsigned char uuid[16];
 		[anchor.identifier getUUIDBytes:uuid];
 
 #if VERSION_MAJOR == 4
-		ARKitAnchorMesh *tracker = get_anchor_for_uuid(uuid);
+		XRPositionalTracker *tracker;
+		if([anchor isKindOfClass:[ARImageAnchor class]]){
+			ARImageAnchor *img_anchor = (ARImageAnchor*) anchor;
+			NSString *name = img_anchor.name;
+			const char* tracker_name = [name cStringUsingEncoding:NSASCIIStringEncoding];
+			printf("Anchor is from image %s\n", tracker_name);
+			tracker = get_anchor_for_uuid(uuid, tracker_name);
+		} else {
+			char tracker_name[256];
+			sprintf(tracker_name, "Anchor %02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7], uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
+			printf("Getting tracker named %s\n", tracker_name);
+			tracker = get_anchor_for_uuid(uuid, tracker_name);
+		}
 #else
 		ARVRPositionalTracker *tracker = get_anchor_for_uuid(uuid);
 #endif
 
 		if (tracker != NULL) {
-			// lets update our mesh! (using Arjens code as is for now)
-			// we should also probably limit how often we do this...
-
-			// can we safely cast this?
-			ARPlaneAnchor *planeAnchor = (ARPlaneAnchor *)anchor;
-
-			if (@available(iOS 11.3, *)) {
-				if (planeAnchor.geometry.triangleCount > 0) {
-					Ref<SurfaceTool> surftool;
-#if VERSION_MAJOR == 4
-    				surftool.instantiate();
-#else
-        			surftool.instance();
-#endif
-					surftool->begin(Mesh::PRIMITIVE_TRIANGLES);
-
-					for (int j = planeAnchor.geometry.triangleCount * 3 - 1; j >= 0; j--) {
-						int16_t index = planeAnchor.geometry.triangleIndices[j];
-						simd_float3 vrtx = planeAnchor.geometry.vertices[index];
-						simd_float2 textcoord = planeAnchor.geometry.textureCoordinates[index];
-#if VERSION_MAJOR == 4
-						surftool->set_uv(Vector2(textcoord[0], textcoord[1]));
-						surftool->set_color(Color(0.8, 0.8, 0.8));
-#else
-						surftool->add_uv(Vector2(textcoord[0], textcoord[1]));
-						surftool->add_color(Color(0.8, 0.8, 0.8));
-#endif
-						surftool->add_vertex(Vector3(vrtx[0], vrtx[1], vrtx[2]));
-					}
-
-					surftool->generate_normals();
-					
-					tracker->set_mesh(surftool->commit());
-				} else {
-					Ref<Mesh> nomesh;
-					tracker->set_mesh(nomesh);
-				}
-			} else {
-				Ref<Mesh> nomesh;
-				tracker->set_mesh(nomesh);
-			}
 
 			// Note, this also contains a scale factor which gives us an idea of the size of the anchor
 			// We may extract that in our XRAnchor/ARVRAnchor class
@@ -957,6 +955,44 @@ void ARKitInterface::_remove_anchor(GodotARAnchor *p_anchor) {
 
 		remove_anchor_for_uuid(uuid);
 	}
+}
+
+void ARKitInterface::track_image(Ref<Image> img, String img_name, float img_phys_width){
+	int pixw = img->get_width();
+	int pixh = img->get_height();
+	printf("Tracking image %s of size %dx%d\n", img_name.ascii().get_data(), pixw, pixh);
+	
+	printf("Getting pixel data");
+	uint8_t *pixel_data = (uint8_t*) malloc(pixw * pixh * 3);
+	for(int j = 0; j < pixh; j++){
+    for(int i = 0; i < pixw; i++){
+        Color pixc = img->get_pixel(i, j);
+        pixel_data[(i+j*pixw)*3 + 0] = pixc.r * 255.0f; 
+        pixel_data[(i+j*pixw)*3 + 1] = pixc.g * 255.0f; 
+        pixel_data[(i+j*pixw)*3 + 2] = pixc.b * 255.0f; 
+    }}
+	
+	printf("Raw pixel data to CGIImage");
+	CGColorSpaceRef colorspace = CGColorSpaceCreateDeviceRGB();
+	CFDataRef rgbData = CFDataCreate(NULL, pixel_data, pixw * pixh * 3);
+	CGDataProviderRef provider = CGDataProviderCreateWithCFData(rgbData);
+	CGImageRef rgbImageRef = CGImageCreate(pixw, pixh, 8, 24, pixw * 3, colorspace, kCGBitmapByteOrderDefault, provider, NULL, true, kCGRenderingIntentDefault); 
+
+	CFRelease(rgbData);
+	CGDataProviderRelease(provider);
+	CGColorSpaceRelease(colorspace);
+
+	printf("Creating arkit objects");
+	ARReferenceImage* arrefimg = [[ARReferenceImage alloc] initWithCGImage:rgbImageRef orientation:kCGImagePropertyOrientationUp physicalWidth:img_phys_width];
+	// Need to drop the "unsigned" 
+	const char* data_ptr = img_name.ascii().get_data();
+	
+	arrefimg.name = [[NSString alloc] initWithCString:data_ptr encoding:NSASCIIStringEncoding];
+
+	configuration.detectionImages = [configuration.detectionImages setByAddingObject:arrefimg];
+
+	printf("Updating AR Configuration...\n");
+	[ar_session runWithConfiguration:configuration];
 }
 
 ARKitInterface::ARKitInterface() {

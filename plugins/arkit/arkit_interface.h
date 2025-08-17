@@ -31,6 +31,8 @@
 #ifndef ARKIT_INTERFACE_H
 #define ARKIT_INTERFACE_H
 
+#include "core/io/image.h"
+#include "core/object/ref_counted.h"
 #include "core/version.h"
 
 #if VERSION_MAJOR == 4
@@ -100,7 +102,7 @@ private:
 #endif
 
 	struct anchor_map {
-		GodotARTracker *tracker;
+		XRPositionalTracker *tracker;
 		unsigned char uuid[16];
 	};
 
@@ -108,7 +110,7 @@ private:
 	unsigned int num_anchors;
 	unsigned int max_anchors;
 	anchor_map *anchors;
-	GodotARTracker *get_anchor_for_uuid(const unsigned char *p_uuid);
+	XRPositionalTracker *get_anchor_for_uuid(const unsigned char *p_uuid, const char* name);
 	void remove_anchor_for_uuid(const unsigned char *p_uuid);
 	void remove_all_anchors();
 
@@ -160,6 +162,8 @@ public:
 	// called by delegate (void * because C++ and Obj-C don't always mix, should really change all platform/ios/*.cpp files to .mm)
 	void _add_or_update_anchor(GodotARAnchor *p_anchor);
 	void _remove_anchor(GodotARAnchor *p_anchor);
+
+	void track_image(Ref<Image> img, String img_name, float img_phys_width);
 
 	ARKitInterface();
 	~ARKitInterface();

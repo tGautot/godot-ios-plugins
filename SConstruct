@@ -25,7 +25,7 @@ opts.Add(BoolVariable('simulator', "Compilation platform", 'no'))
 opts.Add(BoolVariable('use_llvm', "Use the LLVM / Clang compiler", 'no'))
 opts.Add(PathVariable('target_path', 'The path where the lib is installed.', 'bin/'))
 opts.Add(EnumVariable('plugin', 'Plugin to build', '', ['', 'apn', 'arkit', 'camera', 'icloud', 'gamecenter', 'inappstore', 'photo_picker']))
-opts.Add(EnumVariable('version', 'Godot version to target', '', ['', '3.x', '4.0']))
+opts.Add(EnumVariable('version', 'Godot version to target', '', ['', '3.x', '4.0', '4.4']))
 
 # Updates the environment with the option variables.
 opts.Update(env)
@@ -90,6 +90,12 @@ env.Prepend(CXXFLAGS=[
 ])
 env.Append(LINKFLAGS=["-arch", env['arch'], '-isysroot', sdk_path, '-F' + sdk_path])
 
+
+
+major = env['version'][0]
+minor = env['version'][2]
+env.Prepend(CXXFLAGS=['-DVERSION_MAJOR='+major, '-DVERSION_MINOR='+minor])
+
 if env['version'] == '3.x':
     env.Prepend(CFLAGS=['-std=gnu11'])
     env.Prepend(CXXFLAGS=['-DGLES_ENABLED', '-std=gnu++14'])
@@ -116,9 +122,9 @@ if env['version'] == '3.x':
         ])
 
         env.Prepend(CXXFLAGS=['-fomit-frame-pointer'])
-elif env['version'] == '4.0':
+elif env['version'] == '4.0' or env['version'] == '4.4':
     env.Prepend(CFLAGS=['-std=gnu11'])
-    env.Prepend(CXXFLAGS=['-DVULKAN_ENABLED', '-std=gnu++17'])
+    env.Prepend(CXXFLAGS=['-DVULKAN_ENABLED', '-std=gnu++17', ])
 
     if env['target'] == 'debug':
         env.Prepend(CXXFLAGS=[
@@ -152,7 +158,7 @@ if env['version'] == '3.x':
         'godot/platform/iphone',
     ])
 else:
-       env.Append(CPPPATH=[
+    env.Append(CPPPATH=[
         '.', 
         'godot', 
         'godot/platform/ios',
@@ -166,9 +172,15 @@ sources.append(Glob('plugins/' + env['plugin'] + '/*.m'))
 # lib<plugin>.<arch>-<simulator|ios>.<release|debug|release_debug>.a
 library_platform = env["arch"] + "-" + ("simulator" if env["simulator"] else "ios")
 library_name = env['plugin'] + "." + library_platform + "." + env["target"] + ".a"
-library = env.StaticLibrary(target=env['target_path'] + library_name, source=sources)
 
-Default(library)
+env.Tool("compilation_db")
+cbd = env.CompilationDatabase("compile_commands.json")
+
+Alias("cbd", cbd)
+
+#library = env.StaticLibrary(target=env['target_path'] + library_name, source=sources)
+env.StaticLibrary(target=env['target_path'] + library_name, source=sources)
+#Default(library)
 
 # Generates help for the -h scons option.
 Help(opts.GenerateHelpText(env))
